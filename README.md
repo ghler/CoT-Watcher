@@ -1,10 +1,10 @@
 # CoT Watcher
 
-A Streamlit dashboard for exploring CFTC Commitments of Traders data, Engine for Charting, Divergence exploring, and much more 
+A Streamlit dashboard and background updater for CFTC Commitments of Traders (CoT) positioning, Yahoo Finance Tuesday spot prices, up to 10 years of persistent history, email alerts, and Excel exports.
 
 ## Run with Docker
 
-Build the image:
+Build and start the services:
 
 ```sh
-docker build -t cot-watcher .
+docker compose up -d --build

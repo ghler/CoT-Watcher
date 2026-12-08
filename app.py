@@ -4,6 +4,9 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 from plotly.subplots import make_subplots
+import json
+from datetime import datetime
+from pathlib import Path
 
 st.set_page_config(
     layout="wide",
@@ -267,6 +270,32 @@ with st.sidebar:
     st.header("⚙️ Controls")
 
     if st.button("🔄 Refresh CFTC Data", use_container_width=True):
+    try:
+        from cot_data import download_changed_archives
+
+        updated_years = download_changed_archives()
+        if updated_years:
+            st.success(
+                f"CFTC archives updated for: {', '.join(map(str, updated_years))}"
+            )
+        else:
+            st.success("CFTC check completed; no archive revisions detected.")
+    except Exception as exc:
+        st.error(f"CFTC refresh failed: {exc}")
+
+    fetch_recent_universe.clear()
+    status_file = Path("/data/updater_status.json")
+
+if status_file.exists():
+    try:
+        status = json.loads(status_file.read_text(encoding="utf-8"))
+        checked_at = status.get("checked_at_eastern", "Unknown")
+        result = status.get("result", "Unknown")
+        st.caption(f"Scheduled updater: {result} • Last check: {checked_at}")
+    except json.JSONDecodeError:
+        st.caption("Scheduled updater status unavailable.")
+else:
+    st.caption("Scheduled updater has not recorded a status yet.")
         fetch_recent_universe.clear()
         fetch_historical_data.clear()
         load_cftc_data.clear()

@@ -6,7 +6,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from cot_data import DATA_DIR, download_changed_archives
+from cot_data import (
+    DATA_DIR,
+    download_changed_archives,
+    load_alert_config,
+    send_email_alert,
+)
 
 EASTERN = ZoneInfo("America/New_York")
 STATUS_FILE = DATA_DIR / "updater_status.json"
@@ -27,17 +32,33 @@ def next_friday_run(now: datetime | None = None) -> datetime:
     return target
 
 
-def check_for_updates() -> list[int]:
-    """Check CFTC archives and record when this updater last ran."""
+def check_for_updates(years: int = 10) -> list[int]:
+    """Check CFTC archives, persist up to 10 years, and send email if configured."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     checked_at = datetime.now(EASTERN)
 
     try:
-        updated_years = download_changed_archives()
+        updated_years = download_changed_archives(years=years)
+        alert_status = "skipped"
+        cfg = load_alert_config()
+
+        if updated_years and cfg.get("enabled"):
+            ok, msg = send_email_alert(
+                subject=f"[CoT-Watcher] CFTC Archives Updated ({updated_years})",
+                body=(
+                    f"CFTC archives updated at {checked_at.isoformat()}.\n"
+                    f"Updated years: {updated_years}\n"
+                    f"Data directory: {DATA_DIR}"
+                ),
+                config=cfg,
+            )
+            alert_status = msg if ok else f"error: {msg}"
+
         status = {
             "checked_at_eastern": checked_at.isoformat(),
             "result": "completed",
             "updated_years": updated_years,
+            "alert_status": alert_status,
         }
         print(
             f"[{checked_at.isoformat()}] CFTC check completed. "
@@ -60,14 +81,11 @@ def check_for_updates() -> list[int]:
 
 
 def main() -> None:
-    print("CFTC updater started. Schedule: Friday 19:00 America/New_York.")
+    print("CFTC updater started. Schedule: Friday 19:00 America/New_York (10Y history).")
 
-    # Check once on startup so the first deployment can populate /data
-    # without waiting until Friday evening.
     try:
-        check_for_updates()
+        check_for_updates(years=10)
     except Exception:
-        # Keep the scheduler alive; a later scheduled run can try again.
         pass
 
     while True:
@@ -83,9 +101,8 @@ def main() -> None:
         time.sleep(seconds_until_run)
 
         try:
-            check_for_updates()
+            check_for_updates(years=10)
         except Exception:
-            # Keep the updater running after transient network or source errors.
             pass
 
 

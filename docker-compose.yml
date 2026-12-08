@@ -7,6 +7,14 @@ services:
       - "8501:8501"
     environment:
       COT_DATA_DIR: /data
+      CFTC_APP_TOKEN: ${CFTC_APP_TOKEN:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
     volumes:
       - cot-data:/data
     healthcheck:
@@ -32,6 +40,14 @@ services:
     restart: unless-stopped
     environment:
       COT_DATA_DIR: /data
+      CFTC_APP_TOKEN: ${CFTC_APP_TOKEN:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
     volumes:
       - cot-data:/data
     command:

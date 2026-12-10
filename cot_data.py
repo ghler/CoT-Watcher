@@ -179,7 +179,7 @@ DEFAULT_WATCHLIST_CONFIG: dict[str, dict] = {
     "099741": {"label": "EURUSD", "spot": "EURUSD=X", "future": "6E=F", "usd_per_unit": False},
     "112741": {"label": "NZDUSD", "spot": "NZDUSD=X", "future": "6N=F", "usd_per_unit": False},
     "133LM5": {"label": "BITCOINUSD", "spot": "BTC-USD", "future": "BTC=F", "usd_per_unit": False},
-    "134741": {"label": "US 02Y", "spot": "^FVX", "future": "ZT=F", "usd_per_unit": False},
+    "134741": {"label": "US02Y", "spot": "^FVX", "future": "ZT=F", "usd_per_unit": False},
     "232741": {"label": "AUDUSD", "spot": "AUDUSD=X", "future": "6A=F", "usd_per_unit": False},
     "299741": {"label": "EURGBP", "spot": "EURGBP=X", "future": "EURGBP=X", "usd_per_unit": False},
 }
@@ -211,8 +211,14 @@ ARCHIVE_LINK_PATTERN = re.compile(
 YEAR_PATTERN = re.compile(r"(20\d{2})", re.I)
 
 
+def _clean_symbol_or_label(value: object, fallback: str = "") -> str:
+    raw = str(value or "").strip()
+    cleaned = "".join(raw.split())
+    return cleaned or fallback
+
+
 def normalize_code(code: str) -> str:
-    cleaned = str(code).strip().upper()
+    cleaned = "".join(str(code).strip().upper().split())
     if cleaned.endswith(".0"):
         cleaned = cleaned[:-2]
     if cleaned.isdigit() and len(cleaned) < 6:
@@ -224,7 +230,7 @@ def clean_market_code(series: pd.Series) -> pd.Series:
     def _fmt(val: object) -> str:
         if val is None or pd.isna(val):
             return ""
-        s = str(val).strip().upper()
+        s = "".join(str(val).strip().upper().split())
         if s.endswith(".0"):
             s = s[:-2]
         if s.isdigit() and len(s) < 6:
@@ -254,10 +260,16 @@ def load_watchlist() -> dict[str, dict]:
             if not code or not isinstance(v, dict):
                 continue
             default_meta = DEFAULT_WATCHLIST_CONFIG.get(code, {})
-            spot = str(v.get("spot") or default_meta.get("spot") or "").strip()
-            future = str(v.get("future") or default_meta.get("future") or spot).strip()
-            label = str(v.get("label") or default_meta.get("label") or code).strip()
-            usd_per_unit = bool(v.get("usd_per_unit", default_meta.get("usd_per_unit", False)))
+            spot = _clean_symbol_or_label(v.get("spot"), default_meta.get("spot", ""))
+            future = _clean_symbol_or_label(
+                v.get("future"), default_meta.get("future", spot) or spot
+            )
+            label = _clean_symbol_or_label(
+                v.get("label"), default_meta.get("label", code) or code
+            )
+            usd_per_unit = bool(
+                v.get("usd_per_unit", default_meta.get("usd_per_unit", False))
+            )
             out[code] = {
                 "label": label,
                 "spot": spot,
@@ -276,9 +288,9 @@ def save_watchlist(watchlist: dict[str, dict]) -> None:
         code = normalize_code(k)
         if not code:
             continue
-        spot = str(v.get("spot", "")).strip()
-        future = str(v.get("future", "") or spot).strip()
-        label = str(v.get("label", "") or code).strip()
+        spot = _clean_symbol_or_label(v.get("spot"), "")
+        future = _clean_symbol_or_label(v.get("future"), spot)
+        label = _clean_symbol_or_label(v.get("label"), code)
         usd_per_unit = bool(v.get("usd_per_unit", False))
         sanitized[code] = {
             "label": label,
@@ -291,7 +303,11 @@ def save_watchlist(watchlist: dict[str, dict]) -> None:
 
 def get_spot_ticker_map(watchlist: dict[str, dict] | None = None) -> dict[str, str]:
     wl = watchlist if watchlist is not None else load_watchlist()
-    mapping = {code: meta["spot"] for code, meta in wl.items() if meta.get("spot")}
+    mapping = {
+        code: _clean_symbol_or_label(meta.get("spot"), "")
+        for code, meta in wl.items()
+        if _clean_symbol_or_label(meta.get("spot"), "")
+    }
     raw_override = os.getenv("YFINANCE_TICKER_MAP_JSON", "").strip()
     if raw_override:
         try:
@@ -299,8 +315,9 @@ def get_spot_ticker_map(watchlist: dict[str, dict] | None = None) -> dict[str, s
             if isinstance(parsed, dict):
                 for k, v in parsed.items():
                     code = normalize_code(k)
-                    if v:
-                        mapping[code] = str(v).strip()
+                    clean_v = _clean_symbol_or_label(v, "")
+                    if clean_v:
+                        mapping[code] = clean_v
         except json.JSONDecodeError:
             pass
     return mapping
@@ -309,9 +326,9 @@ def get_spot_ticker_map(watchlist: dict[str, dict] | None = None) -> dict[str, s
 def get_future_ticker_map(watchlist: dict[str, dict] | None = None) -> dict[str, str]:
     wl = watchlist if watchlist is not None else load_watchlist()
     return {
-        code: (meta.get("future") or meta.get("spot") or "")
+        code: _clean_symbol_or_label(meta.get("future") or meta.get("spot"), "")
         for code, meta in wl.items()
-        if (meta.get("future") or meta.get("spot"))
+        if _clean_symbol_or_label(meta.get("future") or meta.get("spot"), "")
     }
 
 
@@ -473,7 +490,6 @@ def download_changed_archives(
             print(f"Invalid CFTC archive for {year}: {exc}")
             continue
 
-        # Optionally filter rows to allowed watchlist codes before saving
         if code_filter:
             try:
                 raw_book = pd.read_excel(io.BytesIO(workbook_content), engine="xlrd")
@@ -650,12 +666,13 @@ def _fetch_daily_price_series(
     usd_per_unit: bool = False,
 ) -> pd.Series:
     """Fetch daily close prices across a date range; invert only when usd_per_unit=True."""
-    if not ticker:
+    clean_ticker = _clean_symbol_or_label(ticker, "")
+    if not clean_ticker:
         return pd.Series(dtype="float64")
     try:
-        hist = yf.Ticker(ticker).history(start=start_dt, end=end_dt, auto_adjust=False)
+        hist = yf.Ticker(clean_ticker).history(start=start_dt, end=end_dt, auto_adjust=False)
     except Exception as exc:
-        print(f"Yahoo Finance lookup failed for {ticker}: {exc}")
+        print(f"Yahoo Finance lookup failed for {clean_ticker}: {exc}")
         return pd.Series(dtype="float64")
 
     if hist is None or hist.empty or "Close" not in hist.columns:
@@ -672,8 +689,6 @@ def _fetch_daily_price_series(
     series = series[~series.index.duplicated(keep="last")].sort_index()
 
     if usd_per_unit:
-        # Only invert when series looks like USD per foreign unit (e.g., USDJPY ~ 150, USDCAD ~ 1.38)
-        # If ticker already quotes XXX/USD (e.g., JPYUSD ~ 0.0067), keep as-is.
         median_val = float(series.median())
         if median_val > 1.05:
             series = 1.0 / series.replace(0.0, float("nan"))
@@ -718,8 +733,10 @@ def attach_tuesday_spot_prices(
     relevant_codes = [c for c in target_set if c in set(out[code_col])]
     for code in relevant_codes:
         meta = wl.get(code, {})
-        spot_ticker = spot_map.get(code) or meta.get("spot", "")
-        future_ticker = future_map.get(code) or meta.get("future", spot_ticker)
+        spot_ticker = _clean_symbol_or_label(spot_map.get(code) or meta.get("spot"), "")
+        future_ticker = _clean_symbol_or_label(
+            future_map.get(code) or meta.get("future") or spot_ticker, ""
+        )
         usd_per_unit = bool(meta.get("usd_per_unit", False))
 
         mask = out[code_col] == code
@@ -737,17 +754,12 @@ def attach_tuesday_spot_prices(
             future_ticker, start_dt, end_dt, usd_per_unit=usd_per_unit
         )
 
-        # Store full-period series lookup for multi-date chart plotting
-        spot_lookup = spot_series.to_dict() if not spot_series.empty else {}
-        future_lookup = future_series.to_dict() if not future_series.empty else {}
-
         for idx in out.index[mask]:
             rep_dt = out.at[idx, date_col]
             if pd.isna(rep_dt):
                 continue
             rep_norm = pd.Timestamp(rep_dt).normalize()
 
-            # Tuesday on or immediately preceding report date for snapshot spot price
             days_since_tue = (rep_norm.weekday() - 1) % 7
             target_tue = rep_norm - pd.Timedelta(days=days_since_tue)
 
@@ -763,15 +775,12 @@ def attach_tuesday_spot_prices(
                     out.at[idx, "Tuesday_Spot_Date"] = best_dt
                     out.at[idx, "Tuesday_Spot_Price"] = float(eligible_spot.iloc[-1])
 
-                # Price aligned to report date (or nearest prior trading day within 5 days)
                 rep_eligible = spot_series[
                     (spot_series.index <= rep_norm + pd.Timedelta(days=1))
                     & (spot_series.index >= rep_norm - pd.Timedelta(days=6))
                 ]
                 if not rep_eligible.empty:
                     out.at[idx, "Spot_Price_Series"] = float(rep_eligible.iloc[-1])
-                elif spot_lookup:
-                    out.at[idx, "Spot_Price_Series"] = pd.NA
 
             if not future_series.empty:
                 fut_eligible = future_series[
@@ -794,8 +803,12 @@ def fetch_period_price_history(
     wl = watchlist if watchlist is not None else load_watchlist()
     norm_code = normalize_code(code)
     meta = wl.get(norm_code, {})
-    spot_ticker = get_spot_ticker_map(wl).get(norm_code) or meta.get("spot", "")
-    future_ticker = get_future_ticker_map(wl).get(norm_code) or meta.get("future", spot_ticker)
+    spot_ticker = _clean_symbol_or_label(
+        get_spot_ticker_map(wl).get(norm_code) or meta.get("spot"), ""
+    )
+    future_ticker = _clean_symbol_or_label(
+        get_future_ticker_map(wl).get(norm_code) or meta.get("future") or spot_ticker, ""
+    )
     usd_per_unit = bool(meta.get("usd_per_unit", False))
 
     s_str = (pd.Timestamp(start_dt) - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
@@ -856,7 +869,6 @@ def make_excel(
         ascending=[True, False],
     ).reset_index(drop=True)
 
-    # Map existing/standard columns into the exact 128 CFTC_EXPORT_COLUMNS sequence (A..DX)
     export_df = pd.DataFrame(index=df.index)
 
     direct_aliases: dict[str, list[str]] = {
@@ -888,7 +900,6 @@ def make_excel(
         else:
             export_df[col_name] = ""
 
-    # Populate formatted dates if missing
     if export_df["Report_Date_as_MM_DD_YYYY"].astype(str).eq("").all():
         export_df["Report_Date_as_MM_DD_YYYY"] = df["report_date_as_yyyy_mm_dd"].dt.strftime(
             "%Y-%m-%d"

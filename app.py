@@ -1,5 +1,4 @@
 import json
-import os
 from datetime import date
 
 import pandas as pd
@@ -15,14 +14,18 @@ from cot_data import (
     REPORT_DATE,
     attach_tuesday_spot_prices,
     clean_market_code,
-    download_changed_archives,
+    fetch_period_price_history,
     get_spot_ticker_map,
     load_alert_config,
     load_history,
+    load_watchlist,
     make_excel,
+    normalize_code,
     save_alert_config,
+    save_watchlist,
     send_email_alert,
 )
+from updater import run_on_demand_refresh
 
 st.set_page_config(
     layout="wide",
@@ -33,8 +36,8 @@ st.set_page_config(
 st.title("🎯 Institutional Macro Trend & COT Positioning Engine")
 st.caption(
     "Persistent CFTC Legacy Futures Only storage (up to 10 years) • "
-    "Manual & Friday 19:00 ET refresh • Yahoo Finance Tuesday spot prices • "
-    "Positioning scanner & email alerts"
+    "On-demand refresh when page is visited • Custom watchlist & full-period price overlay • "
+    "CFTC (A–DX) Excel export"
 )
 
 MAX_HISTORY_YEARS = 10
@@ -49,7 +52,7 @@ NUMERIC_MAP = {
 }
 
 
-def prepare_data(raw_df: pd.DataFrame) -> pd.DataFrame:
+def prepare_data(raw_df: pd.DataFrame, active_codes: list[str]) -> pd.DataFrame:
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
 
@@ -65,11 +68,20 @@ def prepare_data(raw_df: pd.DataFrame) -> pd.DataFrame:
 
     df = df.rename(columns=rename_cols)
     df["cftc_contract_market_code"] = clean_market_code(df["cftc_contract_market_code"])
+    if active_codes:
+        allowed_set = {normalize_code(c) for c in active_codes if normalize_code(c)}
+        df = df[df["cftc_contract_market_code"].isin(allowed_set)]
+
     df["report_date_as_yyyy_mm_dd"] = pd.to_datetime(
         df["report_date_as_yyyy_mm_dd"], errors="coerce"
     )
 
-    for fallback_col in ["contract_market_name", "commodity", "commodity_subgroup_name", "commodity_group_name"]:
+    for fallback_col in [
+        "contract_market_name",
+        "commodity",
+        "commodity_subgroup_name",
+        "commodity_group_name",
+    ]:
         if fallback_col not in df.columns:
             df[fallback_col] = "Uncategorized"
         else:
@@ -138,12 +150,14 @@ def prepare_data(raw_df: pd.DataFrame) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_prepared_history(cache_bust: int = 0) -> pd.DataFrame:
-    raw = load_history(full_columns=False, years=MAX_HISTORY_YEARS)
-    prepared = prepare_data(raw)
+def load_prepared_history(watchlist_key: str, cache_bust: int = 0) -> pd.DataFrame:
+    wl = load_watchlist()
+    codes = list(wl.keys())
+    raw = load_history(full_columns=False, years=MAX_HISTORY_YEARS, allowed_codes=codes)
+    prepared = prepare_data(raw, active_codes=codes)
     if prepared.empty:
         return prepared
-    return attach_tuesday_spot_prices(prepared, codes=CORE_CODES)
+    return attach_tuesday_spot_prices(prepared, codes=codes, watchlist=wl)
 
 
 def build_alert_snapshot(history: pd.DataFrame) -> pd.DataFrame:
@@ -245,16 +259,33 @@ def build_alert_snapshot(history: pd.DataFrame) -> pd.DataFrame:
 
 if "cache_bust" not in st.session_state:
     st.session_state.cache_bust = 0
+if "on_demand_checked_this_session" not in st.session_state:
+    st.session_state.on_demand_checked_this_session = False
+
+# Trigger on-demand CFTC check once per new browser session visit (with 1h cooldown)
+if not st.session_state.on_demand_checked_this_session:
+    st.session_state.on_demand_checked_this_session = True
+    try:
+        res = run_on_demand_refresh(years=MAX_HISTORY_YEARS, cooldown_seconds=3600, force=False)
+        if res.get("updated_years"):
+            st.session_state.cache_bust += 1
+            load_prepared_history.clear()
+    except Exception as exc:
+        st.toast(f"On-demand CFTC refresh note: {exc}", icon="⚠️")
+
+watchlist = load_watchlist()
+watchlist_key = json.dumps(watchlist, sort_keys=True)
 
 with st.sidebar:
     st.header("⚙️ Controls & Storage")
     st.caption(f"Persistent volume: `{DATA_DIR}` (up to {MAX_HISTORY_YEARS} years)")
 
-    if st.button("🔄 Manual CFTC Refresh Now", use_container_width=True):
+    if st.button("🔄 Refresh Now (On-Demand)", use_container_width=True):
         with st.spinner("Checking CFTC archives & refreshing cache..."):
-            updated = download_changed_archives(years=MAX_HISTORY_YEARS)
+            res = run_on_demand_refresh(years=MAX_HISTORY_YEARS, cooldown_seconds=0, force=True)
             st.session_state.cache_bust += 1
             load_prepared_history.clear()
+        updated = res.get("updated_years") or []
         st.success(f"Refresh complete. Updated years: {updated or 'none (up to date)'}")
         st.rerun()
 
@@ -263,11 +294,56 @@ with st.sidebar:
         try:
             st_info = json.loads(status_path.read_text(encoding="utf-8"))
             st.caption(
-                f"Auto-updater: `{st_info.get('result', 'unknown')}` • "
+                f"Mode: `On-Demand` ({st_info.get('result', 'unknown')}) • "
                 f"Last check: `{st_info.get('checked_at_eastern', 'n/a')}`"
             )
         except Exception:
             pass
+
+    st.divider()
+    st.subheader("📌 Market Code Watchlist")
+    with st.expander("➕ Add or Remove Market Codes", expanded=False):
+        with st.form("add_watchlist_form", clear_on_submit=True):
+            new_code_raw = st.text_input("Market Code", placeholder="e.g. 138741")
+            new_label = st.text_input("Display Label", placeholder="e.g. S&P 500 or USDJPY")
+            new_spot = st.text_input("Spot Ticker (Yahoo)", placeholder="e.g. ^GSPC or EURGBP=X")
+            new_future = st.text_input("Future Ticker (Yahoo, optional)", placeholder="e.g. ES=F")
+            new_usd_unit = st.checkbox(
+                "Invert USD/XXX quote to 1 unit in USD (for USD-base FX only)",
+                value=False,
+            )
+            submitted = st.form_submit_button("Add / Update Code")
+            if submitted:
+                code_clean = normalize_code(new_code_raw)
+                if not code_clean:
+                    st.error("Please enter a valid CFTC market code.")
+                else:
+                    watchlist[code_clean] = {
+                        "label": new_label.strip() or code_clean,
+                        "spot": new_spot.strip(),
+                        "future": (new_future.strip() or new_spot.strip()),
+                        "usd_per_unit": bool(new_usd_unit),
+                    }
+                    save_watchlist(watchlist)
+                    st.session_state.cache_bust += 1
+                    load_prepared_history.clear()
+                    st.success(f"Saved market code {code_clean}.")
+                    st.rerun()
+
+        codes_to_remove = st.multiselect(
+            "Select Market Codes to Remove",
+            options=list(watchlist.keys()),
+            format_func=lambda c: f"{c} ({watchlist[c].get('label', c)})",
+        )
+        if st.button("🗑️ Remove Selected Codes", use_container_width=True):
+            if codes_to_remove:
+                for c in codes_to_remove:
+                    watchlist.pop(c, None)
+                save_watchlist(watchlist)
+                st.session_state.cache_bust += 1
+                load_prepared_history.clear()
+                st.success(f"Removed {len(codes_to_remove)} code(s).")
+                st.rerun()
 
     st.divider()
     st.subheader("📧 Email Alert Configuration")
@@ -311,20 +387,20 @@ with st.sidebar:
             (st.success if ok else st.error)(msg)
 
 
-data = load_prepared_history(st.session_state.cache_bust)
+data = load_prepared_history(watchlist_key, st.session_state.cache_bust)
 if data.empty:
     st.warning(
-        "No COT data loaded yet. Click **Manual CFTC Refresh Now** in the sidebar "
-        "or start the `cot-updater` service to populate persistent storage."
+        "No COT data loaded yet for your active watchlist. Click **Refresh Now (On-Demand)** "
+        "in the sidebar to fetch CFTC data."
     )
     st.stop()
 
 snapshot = build_alert_snapshot(data)
 
 # =============================================================================
-# EXCEL EXPORT (LATEST WEEK BY DEFAULT, OR UP TO 10-YEAR DATE RANGE)
+# EXCEL EXPORT (CFTC A-DX LAYOUT WITH SPOT PRICE IN DW & FUTURE PRICE IN DX)
 # =============================================================================
-with st.expander("📥 Excel Export (Grouped by CFTC Code, Newest Date First)", expanded=False):
+with st.expander("📥 Excel Export (CFTC Layout A–DX, Grouped by Code, Newest First)", expanded=False):
     ex_col1, ex_col2, ex_col3 = st.columns([2, 2, 2])
     with ex_col1:
         export_mode = st.radio(
@@ -355,15 +431,15 @@ with st.expander("📥 Excel Export (Grouped by CFTC Code, Newest Date First)", 
     try:
         excel_bytes = make_excel(
             history_df=data,
-            codes=None,
+            codes=list(watchlist.keys()),
             start=start_export,
             end=end_export,
             latest_week_only=(export_mode == "Latest Week (Default)"),
         )
         filename = (
-            f"cot_latest_week_{max_avail_date:%Y%m%d}.xlsx"
+            f"cot_cftc_latest_{max_avail_date:%Y%m%d}.xlsx"
             if export_mode == "Latest Week (Default)"
-            else f"cot_history_{start_export:%Y%m%d}_{end_export:%Y%m%d}.xlsx"
+            else f"cot_cftc_{start_export:%Y%m%d}_{end_export:%Y%m%d}.xlsx"
         )
         st.download_button(
             "⬇️ Download Excel (.xlsx)",
@@ -399,7 +475,7 @@ else:
             flow = row["Net_NonComm_3W_Momentum"]
             flow_txt = "n/a" if pd.isna(flow) else f"{float(flow):+,.0f}"
             spot_val = row.get("Tuesday_Spot_Price")
-            spot_txt = f" • Spot **{float(spot_val):,.2f}**" if pd.notna(spot_val) else ""
+            spot_txt = f" • Spot **{float(spot_val):,.4f}**" if pd.notna(spot_val) else ""
             card_fn = st.error if score >= 85 else (st.warning if score >= 70 else st.info)
             card_fn(
                 f"**{title}**\n\n{signal}\n\n"
@@ -418,7 +494,7 @@ with scanner_tab:
         group_options = ["All"] + sorted(snapshot["commodity_group_name"].unique().tolist())
         selected_group = st.selectbox("Commodity Group", group_options)
     with c2:
-        search_text = st.text_input("Market Search", placeholder="Gold, Crude, S&P, Euro...")
+        search_text = st.text_input("Market Search", placeholder="Gold, Crude, Euro, BTC...")
     with c3:
         rank_choice = st.selectbox(
             "Rank By",
@@ -499,7 +575,7 @@ with scanner_tab:
             "cftc_contract_market_code": "CFTC Code",
             "market_and_exchange_names": "Market",
             "Spot_Ticker": "Spot Ticker",
-            "Tuesday_Spot_Price": "Tuesday Spot",
+            "Tuesday_Spot_Price": "Spot Price",
             "COT_Index_Pct": "COT Index %",
             "Net_NonComm": "Net Spec Position",
             "Net_NonComm_3W_Momentum": "3W Momentum",
@@ -512,7 +588,7 @@ with scanner_tab:
     st.dataframe(
         scanner_df.style.format(
             {
-                "Tuesday Spot": "{:,.4f}",
+                "Spot Price": "{:,.4f}",
                 "COT Index %": "{:.1f}%",
                 "Net Spec Position": "{:+,.0f}",
                 "3W Momentum": "{:+,.0f}",
@@ -527,14 +603,16 @@ with scanner_tab:
     )
 
 with detail_tab:
-    st.subheader("📈 Market Deep Dive")
+    st.subheader("📈 Market Deep Dive (Full Period Price + Positioning)")
+    active_list = list(watchlist.keys())
     labels = {
         row["cftc_contract_market_code"]: (
-            f"{row['market_and_exchange_names']} [{row['cftc_contract_market_code']}]"
+            f"{watchlist.get(row['cftc_contract_market_code'], {}).get('label', row['market_and_exchange_names'])} "
+            f"[{row['cftc_contract_market_code']}]"
         )
         for _, row in snapshot.iterrows()
     }
-    ordered_codes = [c for c in CORE_CODES if c in labels] + [c for c in labels if c not in CORE_CODES]
+    ordered_codes = [c for c in active_list if c in labels] + [c for c in labels if c not in active_list]
 
     selected_code = st.selectbox("Select Market", ordered_codes, format_func=lambda c: labels[c])
     asset_df = (
@@ -548,16 +626,23 @@ with detail_tab:
     cutoff = latest_asset_date - pd.DateOffset(years=lookback)
     chart_df = asset_df[asset_df["report_date_as_yyyy_mm_dd"] >= cutoff].copy()
 
+    spot_hist, fut_hist, spot_ticker, fut_ticker = fetch_period_price_history(
+        code=selected_code,
+        start_dt=cutoff,
+        end_dt=latest_asset_date,
+        watchlist=watchlist,
+    )
+
     latest = asset_df.iloc[-1]
-    spot_val = latest.get("Tuesday_Spot_Price")
-    spot_ticker = latest.get("Spot_Ticker") or get_spot_ticker_map().get(selected_code, "N/A")
+    latest_spot = float(spot_hist.iloc[-1]) if not spot_hist.empty else latest.get("Tuesday_Spot_Price")
+    ticker_label = spot_ticker or get_spot_ticker_map(watchlist).get(selected_code, "N/A")
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("COT Index", f"{float(latest['COT_Index_Pct']):.1f}%")
     k2.metric("Net Speculators", f"{int(latest['Net_NonComm']):+,}")
     k3.metric(
-        f"Tuesday Spot ({spot_ticker})",
-        f"{float(spot_val):,.4f}" if pd.notna(spot_val) else "—",
+        f"Latest Price ({ticker_label})",
+        f"{float(latest_spot):,.4f}" if pd.notna(latest_spot) else "—",
     )
     k4.metric("Latest Report", f"{latest_asset_date:%Y-%m-%d}")
 
@@ -571,16 +656,27 @@ with detail_tab:
         ),
         secondary_y=False,
     )
-    if "Tuesday_Spot_Price" in chart_df.columns and chart_df["Tuesday_Spot_Price"].notna().any():
+    if not spot_hist.empty:
         fig_abs.add_trace(
             go.Scatter(
-                x=chart_df["report_date_as_yyyy_mm_dd"],
-                y=chart_df["Tuesday_Spot_Price"],
-                name=f"Tuesday Spot ({spot_ticker})",
-                line=dict(color="#e67e22", width=2, dash="dot"),
+                x=spot_hist.index,
+                y=spot_hist.values,
+                name=f"Price History ({ticker_label})",
+                line=dict(color="#e67e22", width=2),
             ),
             secondary_y=True,
         )
+    elif "Spot_Price_Series" in chart_df.columns and chart_df["Spot_Price_Series"].notna().any():
+        fig_abs.add_trace(
+            go.Scatter(
+                x=chart_df["report_date_as_yyyy_mm_dd"],
+                y=chart_df["Spot_Price_Series"],
+                name=f"Price Series ({ticker_label})",
+                line=dict(color="#e67e22", width=2),
+            ),
+            secondary_y=True,
+        )
+
     fig_abs.update_layout(hovermode="x unified", margin=dict(l=40, r=40, t=20, b=20))
     st.plotly_chart(fig_abs, use_container_width=True)
 

@@ -262,7 +262,6 @@ if "cache_bust" not in st.session_state:
 if "on_demand_checked_this_session" not in st.session_state:
     st.session_state.on_demand_checked_this_session = False
 
-# Trigger on-demand CFTC check once per new browser session visit (with 1h cooldown)
 if not st.session_state.on_demand_checked_this_session:
     st.session_state.on_demand_checked_this_session = True
     try:
@@ -305,9 +304,9 @@ with st.sidebar:
     with st.expander("➕ Add or Remove Market Codes", expanded=False):
         with st.form("add_watchlist_form", clear_on_submit=True):
             new_code_raw = st.text_input("Market Code", placeholder="e.g. 138741")
-            new_label = st.text_input("Display Label", placeholder="e.g. S&P 500 or USDJPY")
-            new_spot = st.text_input("Spot Ticker (Yahoo)", placeholder="e.g. ^GSPC or EURGBP=X")
-            new_future = st.text_input("Future Ticker (Yahoo, optional)", placeholder="e.g. ES=F")
+            new_label = st.text_input("Display Label (no spaces)", placeholder="e.g. US02Y or EURGBP")
+            new_spot = st.text_input("Spot Ticker (Yahoo)", placeholder="e.g. ^FVX or EURGBP=X")
+            new_future = st.text_input("Future Ticker (Yahoo, optional)", placeholder="e.g. ZT=F")
             new_usd_unit = st.checkbox(
                 "Invert USD/XXX quote to 1 unit in USD (for USD-base FX only)",
                 value=False,
@@ -318,10 +317,13 @@ with st.sidebar:
                 if not code_clean:
                     st.error("Please enter a valid CFTC market code.")
                 else:
+                    label_clean = "".join(new_label.split()) or code_clean
+                    spot_clean = "".join(new_spot.split())
+                    future_clean = "".join(new_future.split()) or spot_clean
                     watchlist[code_clean] = {
-                        "label": new_label.strip() or code_clean,
-                        "spot": new_spot.strip(),
-                        "future": (new_future.strip() or new_spot.strip()),
+                        "label": label_clean,
+                        "spot": spot_clean,
+                        "future": future_clean,
                         "usd_per_unit": bool(new_usd_unit),
                     }
                     save_watchlist(watchlist)
